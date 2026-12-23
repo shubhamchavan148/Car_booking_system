@@ -1,5 +1,6 @@
 package com.example.CBS.service;
 
+import com.example.CBS.exception.BookingConflictException;
 import com.example.CBS.model.*;
 import com.example.CBS.model.Booking.BookingStatus;
 import com.example.CBS.repository.BookingRepository;
@@ -13,8 +14,10 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 @Service
@@ -27,80 +30,131 @@ public class BookingService {
     private final CabRepository cabRepository;
     private final PaymentService paymentService;
     private final RedisGeoService redisGeoService;
+    private final RedisLockService redisLockService;
 
     public BookingService(BookingRepository bookingRepository,
                           RiderRepository riderRepository,
                           DriverRepository driverRepository,
                           CabRepository cabRepository,
                           PaymentService paymentService,
-                          RedisGeoService redisGeoService) {
+                          RedisGeoService redisGeoService,
+                          RedisLockService redisLockService) {
         this.bookingRepository = bookingRepository;
         this.riderRepository = riderRepository;
         this.driverRepository = driverRepository;
         this.cabRepository = cabRepository;
         this.paymentService = paymentService;
         this.redisGeoService = redisGeoService;
+        this.redisLockService = redisLockService;
     }
 
     @Transactional
     public Booking requestRide(Long riderId, Location pickup, Location dropoff, Cab.CabType preferredCabType) {
-        Rider rider = riderRepository.findById(riderId)
-                .orElseThrow(() -> new RuntimeException("Rider not found with ID: " + riderId));
-
-        Booking booking = new Booking();
-        booking.setRider(rider);
-        booking.setPickupLocation(pickup);
-        booking.setDropoffLocation(dropoff);
-        booking.setStatus(BookingStatus.PENDING);
-        booking.setEstimatedFare(calculateEstimatedFare(pickup, dropoff, preferredCabType));
-        booking = bookingRepository.save(booking);
-
-        // 1. Primary lookup: Sub-2ms Redis Geospatial nearest-driver search within 5 km
-        Optional<Driver> availableDriver = Optional.empty();
-        Long nearestDriverId = redisGeoService.findNearestDriverId(
-                pickup.getLatitude(), pickup.getLongitude(), 5.0, preferredCabType
-        );
-        if (nearestDriverId != null) {
-            availableDriver = driverRepository.findById(nearestDriverId)
-                    .filter(d -> Boolean.TRUE.equals(d.getIsAvailable())
-                            && d.getCab() != null
-                            && Boolean.TRUE.equals(d.getCab().getIsActive()));
+        String riderLockKey = "lock:rider:booking:" + riderId;
+        String riderToken = redisLockService.tryLock(riderLockKey, Duration.ofSeconds(10));
+        if (riderToken == null) {
+            throw new BookingConflictException(
+                    "A ride request is already being processed for your account. Please wait a few seconds."
+            );
         }
 
-        // 2. Fallback lookup: PostgreSQL scan if no driver within 5 km in Redis
-        if (availableDriver.isEmpty()) {
-            availableDriver = driverRepository.findByIsAvailableTrue().stream()
-                    .filter(driver -> driver.getCab() != null
-                            && driver.getCab().getCabType() == preferredCabType
-                            && Boolean.TRUE.equals(driver.getCab().getIsActive()))
-                    .findFirst();
+        try {
+            Rider rider = riderRepository.findById(riderId)
+                    .orElseThrow(() -> new RuntimeException("Rider not found with ID: " + riderId));
+
+            Booking booking = new Booking();
+            booking.setRider(rider);
+            booking.setPickupLocation(pickup);
+            booking.setDropoffLocation(dropoff);
+            booking.setStatus(BookingStatus.PENDING);
+            booking.setEstimatedFare(calculateEstimatedFare(pickup, dropoff, preferredCabType));
+            booking = bookingRepository.save(booking);
+
+            // 1. Primary lookup: Candidate drivers within 5 km via Redis Geospatial, guarded by atomic driver lock
+            Optional<Driver> availableDriver = Optional.empty();
+            String lockedDriverKey = null;
+            String lockedDriverToken = null;
+            boolean matchedViaRedis = false;
+
+            List<Map<String, Object>> nearbyDrivers = redisGeoService.findNearbyDrivers(
+                    pickup.getLatitude(), pickup.getLongitude(), 5.0, preferredCabType
+            );
+
+            for (Map<String, Object> candidate : nearbyDrivers) {
+                Long candidateId = (Long) candidate.get("driverId");
+                String candidateLockKey = "lock:driver:" + candidateId;
+                String candidateToken = redisLockService.tryLock(candidateLockKey, Duration.ofSeconds(10));
+                if (candidateToken == null) {
+                    continue; // Driver currently locked by another concurrent booking
+                }
+
+                Optional<Driver> verified = driverRepository.findById(candidateId)
+                        .filter(d -> Boolean.TRUE.equals(d.getIsAvailable())
+                                && d.getCab() != null
+                                && Boolean.TRUE.equals(d.getCab().getIsActive()));
+                if (verified.isPresent()) {
+                    availableDriver = verified;
+                    lockedDriverKey = candidateLockKey;
+                    lockedDriverToken = candidateToken;
+                    matchedViaRedis = true;
+                    break;
+                } else {
+                    redisLockService.unlock(candidateLockKey, candidateToken);
+                }
+            }
+
+            // 2. Fallback lookup: PostgreSQL scan if no unlocked driver within 5 km in Redis
+            if (availableDriver.isEmpty()) {
+                for (Driver d : driverRepository.findByIsAvailableTrue()) {
+                    if (d.getCab() != null
+                            && d.getCab().getCabType() == preferredCabType
+                            && Boolean.TRUE.equals(d.getCab().getIsActive())) {
+                        String candidateLockKey = "lock:driver:" + d.getId();
+                        String candidateToken = redisLockService.tryLock(candidateLockKey, Duration.ofSeconds(10));
+                        if (candidateToken != null) {
+                            availableDriver = Optional.of(d);
+                            lockedDriverKey = candidateLockKey;
+                            lockedDriverToken = candidateToken;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            try {
+                if (availableDriver.isPresent()) {
+                    Driver driver = availableDriver.get();
+                    Cab cab = driver.getCab();
+
+                    booking.setDriver(driver);
+                    booking.setCab(cab);
+                    booking.setStatus(BookingStatus.ACCEPTED);
+                    bookingRepository.save(booking);
+
+                    driver.setIsAvailable(false);
+                    driverRepository.save(driver);
+                    redisGeoService.removeDriverFromGeoIndex(driver.getId(), cab.getCabType());
+
+                    log.info("Ride {} matched via {} (locked) to Driver {} for Rider {}",
+                            booking.getId(),
+                            matchedViaRedis ? "Redis-Geo (<5km)" : "DB-Fallback",
+                            driver.getUsername(),
+                            rider.getUsername());
+                } else {
+                    booking.setStatus(BookingStatus.NO_DRIVER_FOUND);
+                    bookingRepository.save(booking);
+                    throw new BookingConflictException(
+                            "No available driver found for your request at the moment. Please try again shortly."
+                    );
+                }
+            } finally {
+                redisLockService.unlock(lockedDriverKey, lockedDriverToken);
+            }
+
+            return booking;
+        } finally {
+            redisLockService.unlock(riderLockKey, riderToken);
         }
-
-        if (availableDriver.isPresent()) {
-            Driver driver = availableDriver.get();
-            Cab cab = driver.getCab();
-
-            booking.setDriver(driver);
-            booking.setCab(cab);
-            booking.setStatus(BookingStatus.ACCEPTED);
-            bookingRepository.save(booking);
-
-            driver.setIsAvailable(false);
-            driverRepository.save(driver);
-            redisGeoService.removeDriverFromGeoIndex(driver.getId(), cab.getCabType());
-
-            log.info("Ride {} matched via {} to Driver {} for Rider {}",
-                    booking.getId(),
-                    nearestDriverId != null ? "Redis-Geo (<5km)" : "DB-Fallback",
-                    driver.getUsername(),
-                    rider.getUsername());
-        } else {
-            booking.setStatus(BookingStatus.NO_DRIVER_FOUND);
-            bookingRepository.save(booking);
-            throw new RuntimeException("No driver found for your request at the moment. Please try again later.");
-        }
-
-        return booking;
     }
 
     @Transactional
@@ -166,14 +220,11 @@ public class BookingService {
         booking.setStatus(BookingStatus.COMPLETED);
         booking.setActualFare(calculateActualFare(booking));
         bookingRepository.save(booking);
-
         paymentService.createPaymentForBooking(booking);
-
         Driver driver = booking.getDriver();
         driver.setIsAvailable(true);
         driver.setCurrentLocation(booking.getDropoffLocation());
         driverRepository.save(driver);
-
         if (booking.getCab() != null && booking.getDropoffLocation() != null) {
             redisGeoService.updateDriverLocation(
                     driver.getId(),
@@ -182,32 +233,25 @@ public class BookingService {
                     booking.getDropoffLocation().getLongitude()
             );
         }
-
         return booking;
     }
-
     @Transactional
     public Booking cancelBooking(Long bookingId, Long userId) {
         Booking booking = bookingRepository.findById(bookingId)
                 .orElseThrow(() -> new RuntimeException("Booking not found with ID: " + bookingId));
-
         if (!booking.getRider().getId().equals(userId)
                 && (booking.getDriver() == null || !booking.getDriver().getId().equals(userId))) {
             throw new SecurityException("You are not authorized to cancel this booking.");
         }
-
         if (booking.getStatus() == BookingStatus.STARTED || booking.getStatus() == BookingStatus.COMPLETED) {
             throw new IllegalArgumentException("Cannot cancel a ride that has already started or completed.");
         }
-
         booking.setStatus(BookingStatus.CANCELLED);
         Booking cancelledBooking = bookingRepository.save(booking);
-
         if (booking.getDriver() != null) {
             Driver driver = booking.getDriver();
             driver.setIsAvailable(true);
             driverRepository.save(driver);
-
             if (booking.getCab() != null && driver.getCurrentLocation() != null) {
                 redisGeoService.updateDriverLocation(
                         driver.getId(),
@@ -217,17 +261,14 @@ public class BookingService {
                 );
             }
         }
-
         if (cancelledBooking.getPayment() != null
                 && cancelledBooking.getPayment().getStatus() == Payment.PaymentStatus.COMPLETED) {
             log.info("Initiating refund for cancelled booking. Booking ID: {}", bookingId);
         }
-
         return cancelledBooking;
     }
-
     @Transactional(readOnly = true)
-    public List<Booking> getRiderBookings(Long riderId) {
+    public List getRiderBookings(Long riderId) {
         Rider rider = riderRepository.findById(riderId)
                 .orElseThrow(() -> new RuntimeException("Rider not found with ID: " + riderId));
         return bookingRepository.findByRiderOrderByCreatedAtDesc(rider);
@@ -238,12 +279,10 @@ public class BookingService {
                 .orElseThrow(() -> new RuntimeException("Driver not found with ID: " + driverId));
         return bookingRepository.findByDriverOrderByCreatedAtDesc(driver);
     }
-
     @Transactional(readOnly = true)
     public Optional<Booking> getBookingById(Long bookingId) {
         return bookingRepository.findById(bookingId);
     }
-
     private BigDecimal calculateEstimatedFare(Location pickup, Location dropoff, Cab.CabType cabType) {
         double distance = calculateDistance(pickup, dropoff);
         BigDecimal baseFare = BigDecimal.valueOf(10.0);
@@ -263,11 +302,9 @@ public class BookingService {
         }
         return baseFare.add(ratePerKm.multiply(BigDecimal.valueOf(distance)));
     }
-
     private BigDecimal calculateActualFare(Booking booking) {
         return booking.getEstimatedFare();
     }
-
     private double calculateDistance(Location loc1, Location loc2) {
         final int R = 6371;
         double latDistance = Math.toRadians(loc2.getLatitude() - loc1.getLatitude());
@@ -278,7 +315,6 @@ public class BookingService {
         double c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
         return R * c;
     }
-
     public Page<Booking> getAllBookings(Pageable pageable) {
         return bookingRepository.findAll(pageable);
     }

@@ -1,4 +1,3 @@
-//This service handles operations related to cabs, primarily managed by drivers.
 package com.example.CBS.service;
 
 import com.example.CBS.model.Cab;
@@ -17,10 +16,12 @@ public class CabService {
 
     private final CabRepository cabRepository;
     private final DriverRepository driverRepository;
+    private final RedisGeoService redisGeoService;
 
-    public CabService(CabRepository cabRepository, DriverRepository driverRepository) {
+    public CabService(CabRepository cabRepository, DriverRepository driverRepository, RedisGeoService redisGeoService) {
         this.cabRepository = cabRepository;
         this.driverRepository = driverRepository;
+        this.redisGeoService = redisGeoService;
     }
 
     @Transactional
@@ -36,10 +37,19 @@ public class CabService {
         }
 
         cabDetails.setDriver(driver);
-        cabDetails.setIsActive(true); // Mark cab as active upon registration
+        cabDetails.setIsActive(true);
         Cab savedCab = cabRepository.save(cabDetails);
-        driver.setCab(savedCab); // Associate cab with driver
+        driver.setCab(savedCab);
         driverRepository.save(driver);
+
+        if (Boolean.TRUE.equals(driver.getIsAvailable()) && driver.getCurrentLocation() != null) {
+            redisGeoService.updateDriverLocation(
+                    driverId,
+                    savedCab.getCabType(),
+                    driver.getCurrentLocation().getLatitude(),
+                    driver.getCurrentLocation().getLongitude()
+            );
+        }
         return savedCab;
     }
 
@@ -65,14 +75,13 @@ public class CabService {
         Cab existingCab = cabRepository.findById(cabId)
                 .orElseThrow(() -> new RuntimeException("Cab not found with ID: " + cabId));
 
-        // Update allowed fields
+        Cab.CabType previousType = existingCab.getCabType();
         existingCab.setMake(cabDetails.getMake());
         existingCab.setModel(cabDetails.getModel());
         existingCab.setCabType(cabDetails.getCabType());
         existingCab.setCapacity(cabDetails.getCapacity());
-        existingCab.setIsActive(cabDetails.getIsActive()); // Driver can deactivate their cab
+        existingCab.setIsActive(cabDetails.getIsActive());
 
-        // License plate update might require additional checks if it's unique
         if (!existingCab.getLicensePlate().equals(cabDetails.getLicensePlate())) {
             if (cabRepository.findByLicensePlate(cabDetails.getLicensePlate()).isPresent()) {
                 throw new IllegalArgumentException("New license plate is already in use.");
@@ -80,7 +89,11 @@ public class CabService {
             existingCab.setLicensePlate(cabDetails.getLicensePlate());
         }
 
-        return cabRepository.save(existingCab);
+        Cab updated = cabRepository.save(existingCab);
+        if (previousType != updated.getCabType() && updated.getDriver() != null) {
+            redisGeoService.removeDriverFromGeoIndex(updated.getDriver().getId(), previousType);
+        }
+        return updated;
     }
 
     @Transactional
@@ -89,6 +102,9 @@ public class CabService {
                 .orElseThrow(() -> new RuntimeException("Cab not found with ID: " + cabId));
         cab.setIsActive(false);
         cabRepository.save(cab);
+        if (cab.getDriver() != null) {
+            redisGeoService.removeDriverFromGeoIndex(cab.getDriver().getId(), cab.getCabType());
+        }
     }
 
     @Transactional
@@ -98,10 +114,17 @@ public class CabService {
         driver.setCurrentLocation(newLocation);
         driverRepository.save(driver);
 
-        // Update cab location as well if cab is associated with driver
         cabRepository.findByDriver(driver).ifPresent(cab -> {
             cab.setCurrentCabLocation(newLocation);
             cabRepository.save(cab);
+            if (Boolean.TRUE.equals(driver.getIsAvailable()) && Boolean.TRUE.equals(cab.getIsActive())) {
+                redisGeoService.updateDriverLocation(
+                        driverId,
+                        cab.getCabType(),
+                        newLocation.getLatitude(),
+                        newLocation.getLongitude()
+                );
+            }
         });
     }
 
@@ -111,5 +134,18 @@ public class CabService {
                 .orElseThrow(() -> new RuntimeException("Driver not found with ID: " + driverId));
         driver.setIsAvailable(isAvailable);
         driverRepository.save(driver);
+
+        cabRepository.findByDriver(driver).ifPresent(cab -> {
+            if (isAvailable && Boolean.TRUE.equals(cab.getIsActive()) && driver.getCurrentLocation() != null) {
+                redisGeoService.updateDriverLocation(
+                        driverId,
+                        cab.getCabType(),
+                        driver.getCurrentLocation().getLatitude(),
+                        driver.getCurrentLocation().getLongitude()
+                );
+            } else {
+                redisGeoService.removeDriverFromGeoIndex(driverId, cab.getCabType());
+            }
+        });
     }
 }

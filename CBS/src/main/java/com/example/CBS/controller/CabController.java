@@ -1,4 +1,3 @@
-//Handles cab registration and driver-specific cab/location updates.
 package com.example.CBS.controller;
 
 import com.example.CBS.model.Cab;
@@ -7,6 +6,7 @@ import com.example.CBS.payload.request.CabRegistrationRequest;
 import com.example.CBS.payload.request.DriverLocationUpdateRequest;
 import com.example.CBS.security.services.UserDetailsImpl;
 import com.example.CBS.service.CabService;
+import com.example.CBS.service.RedisGeoService;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -16,18 +16,20 @@ import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
+import java.util.Map;
 
 @RestController
 @RequestMapping("/api/drivers/cabs")
 public class CabController {
 
     private final CabService cabService;
+    private final RedisGeoService redisGeoService;
 
-    public CabController(CabService cabService) {
+    public CabController(CabService cabService, RedisGeoService redisGeoService) {
         this.cabService = cabService;
+        this.redisGeoService = redisGeoService;
     }
 
-    // Helper to get current authenticated user's ID
     private Long getCurrentUserId() {
         Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
         if (authentication != null && authentication.getPrincipal() instanceof UserDetailsImpl) {
@@ -39,7 +41,7 @@ public class CabController {
     @PostMapping("/register")
     @PreAuthorize("hasRole('DRIVER')")
     public ResponseEntity<Cab> registerCab(@Valid @RequestBody CabRegistrationRequest request) {
-        Long driverId = getCurrentUserId(); // The authenticated user's ID is the driver's ID
+        Long driverId = getCurrentUserId();
         Cab cab = new Cab(
                 null,
                 request.getLicensePlate(),
@@ -47,8 +49,8 @@ public class CabController {
                 request.getModel(),
                 request.getCabType(),
                 request.getCapacity(),
-                null, // Driver will be set by service
-                null, // Location will be set by service
+                null,
+                null,
                 true
         );
         Cab registeredCab = cabService.registerCab(driverId, cab);
@@ -62,6 +64,7 @@ public class CabController {
         Location location = new Location();
         location.setLatitude(request.getCurrentLocation().getLatitude());
         location.setLongitude(request.getCurrentLocation().getLongitude());
+        location.setAddress(request.getCurrentLocation().getAddress());
         cabService.updateDriverLocation(driverId, location);
         return ResponseEntity.ok("Driver location updated successfully.");
     }
@@ -83,11 +86,19 @@ public class CabController {
                 .orElse(ResponseEntity.notFound().build());
     }
 
-    // Admin or public view for active cabs (might be restricted further)
     @GetMapping("/active")
-    @PreAuthorize("hasAnyRole('RIDER', 'ADMIN')") // Riders might want to see available cabs
+    @PreAuthorize("hasAnyRole('RIDER', 'ADMIN')")
     public ResponseEntity<List<Cab>> getAllActiveCabs() {
-        List<Cab> activeCabs = cabService.getAllActiveCabs();
-        return ResponseEntity.ok(activeCabs);
+        return ResponseEntity.ok(cabService.getAllActiveCabs());
+    }
+
+    @GetMapping("/nearby")
+    @PreAuthorize("hasAnyRole('RIDER', 'DRIVER', 'ADMIN')")
+    public ResponseEntity<List<Map<String, Object>>> getNearbyCabs(
+            @RequestParam double lat,
+            @RequestParam double lon,
+            @RequestParam(defaultValue = "5.0") double radiusKm,
+            @RequestParam(defaultValue = "SEDAN") Cab.CabType cabType) {
+        return ResponseEntity.ok(redisGeoService.findNearbyDrivers(lat, lon, radiusKm, cabType));
     }
 }

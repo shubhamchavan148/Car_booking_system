@@ -1,5 +1,3 @@
-//This service is central to the cab booking system, managing the ride lifecycle.
-//It demonstrates complex transactional logic.
 package com.example.CBS.service;
 
 import com.example.CBS.model.*;
@@ -8,6 +6,7 @@ import com.example.CBS.repository.BookingRepository;
 import com.example.CBS.repository.CabRepository;
 import com.example.CBS.repository.DriverRepository;
 import com.example.CBS.repository.RiderRepository;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
@@ -19,24 +18,28 @@ import java.util.List;
 import java.util.Optional;
 
 @Service
+@Slf4j
 public class BookingService {
 
     private final BookingRepository bookingRepository;
     private final RiderRepository riderRepository;
     private final DriverRepository driverRepository;
     private final CabRepository cabRepository;
-    private final PaymentService paymentService; // Inject PaymentService
+    private final PaymentService paymentService;
+    private final RedisGeoService redisGeoService;
 
     public BookingService(BookingRepository bookingRepository,
                           RiderRepository riderRepository,
                           DriverRepository driverRepository,
                           CabRepository cabRepository,
-                          PaymentService paymentService) {
+                          PaymentService paymentService,
+                          RedisGeoService redisGeoService) {
         this.bookingRepository = bookingRepository;
         this.riderRepository = riderRepository;
         this.driverRepository = driverRepository;
         this.cabRepository = cabRepository;
         this.paymentService = paymentService;
+        this.redisGeoService = redisGeoService;
     }
 
     @Transactional
@@ -44,36 +47,53 @@ public class BookingService {
         Rider rider = riderRepository.findById(riderId)
                 .orElseThrow(() -> new RuntimeException("Rider not found with ID: " + riderId));
 
-        // 1. Create a new booking with PENDING status
         Booking booking = new Booking();
         booking.setRider(rider);
         booking.setPickupLocation(pickup);
         booking.setDropoffLocation(dropoff);
         booking.setStatus(BookingStatus.PENDING);
-        booking.setEstimatedFare(calculateEstimatedFare(pickup, dropoff, preferredCabType)); // Estimate fare
+        booking.setEstimatedFare(calculateEstimatedFare(pickup, dropoff, preferredCabType));
         booking = bookingRepository.save(booking);
 
-        // 2. Find an available driver (simplified logic: nearest driver in real app)
-        // For demo, just pick the first available driver of preferred type
-        Optional<Driver> availableDriver = driverRepository.findByIsAvailableTrue().stream()
-                .filter(driver -> driver.getCab() != null && driver.getCab().getCabType() == preferredCabType && driver.getCab().getIsActive())
-                .findFirst();
+        // 1. Primary lookup: Sub-2ms Redis Geospatial nearest-driver search within 5 km
+        Optional<Driver> availableDriver = Optional.empty();
+        Long nearestDriverId = redisGeoService.findNearestDriverId(
+                pickup.getLatitude(), pickup.getLongitude(), 5.0, preferredCabType
+        );
+        if (nearestDriverId != null) {
+            availableDriver = driverRepository.findById(nearestDriverId)
+                    .filter(d -> Boolean.TRUE.equals(d.getIsAvailable())
+                            && d.getCab() != null
+                            && Boolean.TRUE.equals(d.getCab().getIsActive()));
+        }
+
+        // 2. Fallback lookup: PostgreSQL scan if no driver within 5 km in Redis
+        if (availableDriver.isEmpty()) {
+            availableDriver = driverRepository.findByIsAvailableTrue().stream()
+                    .filter(driver -> driver.getCab() != null
+                            && driver.getCab().getCabType() == preferredCabType
+                            && Boolean.TRUE.equals(driver.getCab().getIsActive()))
+                    .findFirst();
+        }
 
         if (availableDriver.isPresent()) {
             Driver driver = availableDriver.get();
             Cab cab = driver.getCab();
 
-            // 3. Assign driver and cab to booking, update status to ACCEPTED
             booking.setDriver(driver);
             booking.setCab(cab);
             booking.setStatus(BookingStatus.ACCEPTED);
             bookingRepository.save(booking);
 
-            // 4. Update driver availability (set to unavailable)
             driver.setIsAvailable(false);
             driverRepository.save(driver);
+            redisGeoService.removeDriverFromGeoIndex(driver.getId(), cab.getCabType());
 
-            System.out.println("Ride requested and assigned to Driver " + driver.getUsername() + " for Rider " + rider.getUsername());
+            log.info("Ride {} matched via {} to Driver {} for Rider {}",
+                    booking.getId(),
+                    nearestDriverId != null ? "Redis-Geo (<5km)" : "DB-Fallback",
+                    driver.getUsername(),
+                    rider.getUsername());
         } else {
             booking.setStatus(BookingStatus.NO_DRIVER_FOUND);
             bookingRepository.save(booking);
@@ -113,7 +133,6 @@ public class BookingService {
         return bookingRepository.save(booking);
     }
 
-
     @Transactional
     public Booking startRide(Long bookingId, Long driverId) {
         Booking booking = bookingRepository.findById(bookingId)
@@ -145,31 +164,38 @@ public class BookingService {
 
         booking.setEndTime(LocalDateTime.now());
         booking.setStatus(BookingStatus.COMPLETED);
-        booking.setActualFare(calculateActualFare(booking)); // Calculate actual fare
+        booking.setActualFare(calculateActualFare(booking));
         bookingRepository.save(booking);
 
-        // Initiate payment after ride completion
         paymentService.createPaymentForBooking(booking);
 
-        // Set driver back to available
         Driver driver = booking.getDriver();
         driver.setIsAvailable(true);
+        driver.setCurrentLocation(booking.getDropoffLocation());
         driverRepository.save(driver);
+
+        if (booking.getCab() != null && booking.getDropoffLocation() != null) {
+            redisGeoService.updateDriverLocation(
+                    driver.getId(),
+                    booking.getCab().getCabType(),
+                    booking.getDropoffLocation().getLatitude(),
+                    booking.getDropoffLocation().getLongitude()
+            );
+        }
 
         return booking;
     }
 
     @Transactional
-    public Booking cancelBooking(Long bookingId, Long userId) { // userId can be rider or driver
+    public Booking cancelBooking(Long bookingId, Long userId) {
         Booking booking = bookingRepository.findById(bookingId)
                 .orElseThrow(() -> new RuntimeException("Booking not found with ID: " + bookingId));
 
-        // Check if the user is authorized to cancel (rider or assigned driver)
-        if (!booking.getRider().getId().equals(userId) && (booking.getDriver() == null || !booking.getDriver().getId().equals(userId))) {
+        if (!booking.getRider().getId().equals(userId)
+                && (booking.getDriver() == null || !booking.getDriver().getId().equals(userId))) {
             throw new SecurityException("You are not authorized to cancel this booking.");
         }
 
-        // Only allow cancellation if not already started or completed
         if (booking.getStatus() == BookingStatus.STARTED || booking.getStatus() == BookingStatus.COMPLETED) {
             throw new IllegalArgumentException("Cannot cancel a ride that has already started or completed.");
         }
@@ -177,17 +203,24 @@ public class BookingService {
         booking.setStatus(BookingStatus.CANCELLED);
         Booking cancelledBooking = bookingRepository.save(booking);
 
-        // If a driver was assigned, make them available again
         if (booking.getDriver() != null) {
             Driver driver = booking.getDriver();
             driver.setIsAvailable(true);
             driverRepository.save(driver);
+
+            if (booking.getCab() != null && driver.getCurrentLocation() != null) {
+                redisGeoService.updateDriverLocation(
+                        driver.getId(),
+                        booking.getCab().getCabType(),
+                        driver.getCurrentLocation().getLatitude(),
+                        driver.getCurrentLocation().getLongitude()
+                );
+            }
         }
 
-        // Handle refund if payment was already initiated (conceptual for now)
-        if (cancelledBooking.getPayment() != null && cancelledBooking.getPayment().getStatus() == Payment.PaymentStatus.COMPLETED) {
-            // paymentService.initiateRefund(cancelledBooking.getPayment()); // Placeholder for refund logic
-            System.out.println("Initiating refund for cancelled booking (conceptual). Booking ID: " + bookingId);
+        if (cancelledBooking.getPayment() != null
+                && cancelledBooking.getPayment().getStatus() == Payment.PaymentStatus.COMPLETED) {
+            log.info("Initiating refund for cancelled booking. Booking ID: {}", bookingId);
         }
 
         return cancelledBooking;
@@ -199,7 +232,6 @@ public class BookingService {
                 .orElseThrow(() -> new RuntimeException("Rider not found with ID: " + riderId));
         return bookingRepository.findByRiderOrderByCreatedAtDesc(rider);
     }
-
     @Transactional(readOnly = true)
     public List<Booking> getDriverBookings(Long driverId) {
         Driver driver = driverRepository.findById(driverId)
@@ -212,47 +244,42 @@ public class BookingService {
         return bookingRepository.findById(bookingId);
     }
 
-    // --- Private Helper Methods ---
-
     private BigDecimal calculateEstimatedFare(Location pickup, Location dropoff, Cab.CabType cabType) {
-        // Simple fare calculation: distance based (placeholder)
-        // In a real app: complex logic with actual distance API, time of day, surge pricing, etc.
-        double distance = calculateDistance(pickup, dropoff); // Implement a real distance calculation
+        double distance = calculateDistance(pickup, dropoff);
         BigDecimal baseFare = BigDecimal.valueOf(10.0);
         BigDecimal ratePerKm = BigDecimal.valueOf(2.0);
-
-        // Adjust rate based on cab type
         switch (cabType) {
-            case SEDAN: ratePerKm = BigDecimal.valueOf(2.5); break;
-            case SUV: ratePerKm = BigDecimal.valueOf(3.5); break;
-            case LUXURY: ratePerKm = BigDecimal.valueOf(5.0); break;
-            default: break;
+            case SEDAN:
+                ratePerKm = BigDecimal.valueOf(2.5);
+                break;
+            case SUV:
+                ratePerKm = BigDecimal.valueOf(3.5);
+                break;
+            case LUXURY:
+                ratePerKm = BigDecimal.valueOf(5.0);
+                break;
+            default:
+                break;
         }
-
         return baseFare.add(ratePerKm.multiply(BigDecimal.valueOf(distance)));
     }
 
     private BigDecimal calculateActualFare(Booking booking) {
-        // For simplicity, let's assume actual fare is same as estimated for now.
-        // In a real app: based on actual route taken, traffic, waiting time, etc.
         return booking.getEstimatedFare();
     }
 
     private double calculateDistance(Location loc1, Location loc2) {
-        // Haversine formula for distance between two lat/lon points (simplified)
-        // For a real application, use a dedicated geospatial library or API (e.g., Google Maps Distance Matrix API)
-        final int R = 6371; // Radius of Earth in kilometers
+        final int R = 6371;
         double latDistance = Math.toRadians(loc2.getLatitude() - loc1.getLatitude());
         double lonDistance = Math.toRadians(loc2.getLongitude() - loc1.getLongitude());
         double a = Math.sin(latDistance / 2) * Math.sin(latDistance / 2)
                 + Math.cos(Math.toRadians(loc1.getLatitude())) * Math.cos(Math.toRadians(loc2.getLatitude()))
                 * Math.sin(lonDistance / 2) * Math.sin(lonDistance / 2);
         double c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-        return R * c; // Distance in kilometers
+        return R * c;
     }
 
     public Page<Booking> getAllBookings(Pageable pageable) {
         return bookingRepository.findAll(pageable);
     }
-
 }

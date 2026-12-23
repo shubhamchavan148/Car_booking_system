@@ -1,39 +1,39 @@
-//Specific details for a Driver.
 package com.example.CBS.model;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import jakarta.persistence.*;
 import lombok.Data;
 import lombok.EqualsAndHashCode;
 import lombok.NoArgsConstructor;
-
-import java.util.List;
+import lombok.ToString;
 
 @Entity
 @Table(name = "drivers")
-@PrimaryKeyJoinColumn(name = "user_id") // Links to the 'users' table via user_id
+@PrimaryKeyJoinColumn(name = "user_id")
 @Data
 @NoArgsConstructor
-@EqualsAndHashCode(callSuper = true)
+@EqualsAndHashCode(callSuper = true, exclude = "cab")
+@ToString(callSuper = true, exclude = "cab")
 public class Driver extends User {
     private String licenseNumber;
-    private Double rating = 0.0; // Default rating
-    private Integer numberOfRatings = 0; // Number of ratings received
+    private Double rating = 0.0;
+    private Integer numberOfRatings = 0;
 
+    @JsonIgnore
     @OneToOne(mappedBy = "driver", cascade = CascadeType.ALL, fetch = FetchType.LAZY)
-    private Cab cab; // One-to-one relationship with Cab
+    private Cab cab;
 
     @Embedded
     @AttributeOverrides({
-            @AttributeOverride( name = "latitude", column = @Column(name = "current_latitude")),
-            @AttributeOverride( name = "longitude", column = @Column(name = "current_longitude")),
-            @AttributeOverride( name = "address", column = @Column(name = "current_address"))
+            @AttributeOverride(name = "latitude", column = @Column(name = "current_latitude")),
+            @AttributeOverride(name = "longitude", column = @Column(name = "current_longitude")),
+            @AttributeOverride(name = "address", column = @Column(name = "current_address"))
     })
-    private Location currentLocation; // Driver's last known location
+    private Location currentLocation;
 
     @Column(nullable = false)
-    private Boolean isAvailable = false; // Driver's availability status
+    private Boolean isAvailable = false;
 
-    // Constructor for easy creation
     public Driver(String username, String password, String email, String firstName, String lastName, String licenseNumber) {
         super(null, username, password, email, firstName, lastName, null);
         this.licenseNumber = licenseNumber;
@@ -44,3 +44,4 @@ public class Driver extends User {
         this.numberOfRatings++;
     }
 }
+

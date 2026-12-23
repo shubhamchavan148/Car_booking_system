@@ -11,6 +11,9 @@ import com.example.CBS.service.BookingService;
 import com.example.CBS.repository.RiderRepository; // For rider conversion
 import com.example.CBS.repository.DriverRepository; // For driver conversion
 import jakarta.validation.Valid;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.web.PageableDefault;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
@@ -53,8 +56,8 @@ public class BookingController {
 
         Booking booking = bookingService.requestRide(
                 riderId,
-                new com.cabbooking.cabbookingbackend.model.Location(pickupDTO.getLatitude(), pickupDTO.getLongitude(), pickupDTO.getAddress()),
-                new com.cabbooking.cabbookingbackend.model.Location(dropoffDTO.getLatitude(), dropoffDTO.getLongitude(), dropoffDTO.getAddress()),
+                new com.example.CBS.model.Location(pickupDTO.getLatitude(), pickupDTO.getLongitude(), pickupDTO.getAddress()),
+                new com.example.CBS.model.Location(dropoffDTO.getLatitude(), dropoffDTO.getLongitude(), dropoffDTO.getAddress()),
                 request.getPreferredCabType()
         );
         return new ResponseEntity<>(booking, HttpStatus.CREATED);
@@ -130,9 +133,7 @@ public class BookingController {
     // Admin endpoint
     @GetMapping
     @PreAuthorize("hasRole('ADMIN')")
-    public ResponseEntity<List<Booking>> getAllBookings() {
-        // Not implemented in BookingService yet, but for admin, you could add
-        // List<Booking> findAll(); method to repository and service.
-        return ResponseEntity.ok(bookingService.getBookingRepository().findAll());
+    public ResponseEntity<Page<Booking>> getAllBookings(@PageableDefault(size = 20) Pageable pageable) {
+        return ResponseEntity.ok(bookingService.getAllBookings(pageable));
     }
 }

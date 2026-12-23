@@ -1,11 +1,13 @@
-//Represents a ride booking.
 package com.example.CBS.model;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import jakarta.persistence.*;
 import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.EqualsAndHashCode;
 import lombok.NoArgsConstructor;
+import lombok.ToString;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
@@ -15,22 +17,26 @@ import java.time.LocalDateTime;
 @Data
 @NoArgsConstructor
 @AllArgsConstructor
-@EqualsAndHashCode(callSuper = true)
+@EqualsAndHashCode(callSuper = true, exclude = {"rider", "driver", "cab", "payment"})
+@ToString(callSuper = true, exclude = {"rider", "driver", "cab", "payment"})
 public class Booking extends BaseEntity {
 
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;
 
+    @JsonIgnoreProperties({"hibernateLazyInitializer", "handler"})
     @ManyToOne(fetch = FetchType.LAZY, optional = false)
     @JoinColumn(name = "rider_id", nullable = false)
     private Rider rider;
 
-    @ManyToOne(fetch = FetchType.LAZY) // Can be null initially if driver not assigned
+    @JsonIgnoreProperties({"hibernateLazyInitializer", "handler"})
+    @ManyToOne(fetch = FetchType.LAZY)
     @JoinColumn(name = "driver_id")
     private Driver driver;
 
-    @ManyToOne(fetch = FetchType.LAZY) // Can be null if cab not assigned
+    @JsonIgnoreProperties({"hibernateLazyInitializer", "handler"})
+    @ManyToOne(fetch = FetchType.LAZY)
     @JoinColumn(name = "cab_id")
     private Cab cab;
 
@@ -52,27 +58,28 @@ public class Booking extends BaseEntity {
 
     @Enumerated(EnumType.STRING)
     @Column(nullable = false)
-    private BookingStatus status; // PENDING, ACCEPTED, STARTED, COMPLETED, CANCELLED
+    private BookingStatus status;
 
     private LocalDateTime startTime;
     private LocalDateTime endTime;
 
-    @Column(precision = 10, scale = 2) // For storing currency values
+    @Column(precision = 10, scale = 2)
     private BigDecimal estimatedFare;
 
     @Column(precision = 10, scale = 2)
     private BigDecimal actualFare;
 
+    @JsonIgnore
     @OneToOne(mappedBy = "booking", cascade = CascadeType.ALL, fetch = FetchType.LAZY)
-    private Payment payment; // One-to-one relationship with Payment
+    private Payment payment;
 
     public enum BookingStatus {
-        PENDING,       // Rider requested, waiting for driver
-        ACCEPTED,      // Driver accepted, on the way to pickup
-        ARRIVED,       // Driver arrived at pickup location
-        STARTED,       // Ride has started
-        COMPLETED,     // Ride finished, payment pending/completed
-        CANCELLED,     // Ride cancelled by rider or driver
-        NO_DRIVER_FOUND // No driver available for the request
+        PENDING,
+        ACCEPTED,
+        ARRIVED,
+        STARTED,
+        COMPLETED,
+        CANCELLED,
+        NO_DRIVER_FOUND
     }
 }

@@ -65,12 +65,17 @@ public class SecurityConfig {
         http.csrf(AbstractHttpConfigurer::disable) // Disable CSRF for stateless APIs
                 .exceptionHandling(exception -> exception.authenticationEntryPoint(unauthorizedHandler)) // Handle auth exceptions
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS)) // Stateless sessions for REST APIs
-                .authorizeHttpRequests(authorize -> authorize
-                        .requestMatchers("/api/auth/**").permitAll() // Allow public access to auth endpoints
-                        .requestMatchers("/api/payments/callback").permitAll() // Allow public access for payment callbacks/webhooks
-                        // You can add more public endpoints here if needed
-                        .anyRequest().authenticated() // All other requests require authentication
+                .authorizeHttpRequests(auth -> auth
+                        .requestMatchers(
+                                "/api/auth/**",
+                                "/api/payments/callback",
+                                "/v3/api-docs/**",
+                                "/swagger-ui/**",
+                                "/swagger-ui.html"
+                        ).permitAll()
+                        .anyRequest().authenticated()
                 );
+
 
         http.authenticationProvider(authenticationProvider()); // Set custom authentication provider
 

@@ -1,6 +1,7 @@
 //Details about a cab
 package com.example.CBS.model;
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import jakarta.persistence.*;
 import lombok.AllArgsConstructor;
 import lombok.Data;
@@ -34,6 +35,7 @@ public class Cab extends BaseEntity {
 
     private Integer capacity; // Max passengers
 
+    @JsonIgnoreProperties({"hibernateLazyInitializer", "handler"})
     @OneToOne(fetch = FetchType.LAZY)
     @JoinColumn(name = "driver_id", unique = true, nullable = false) // Foreign key to drivers table
     private Driver driver;

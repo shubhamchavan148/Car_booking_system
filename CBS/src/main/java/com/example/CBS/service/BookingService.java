@@ -8,6 +8,8 @@ import com.example.CBS.repository.BookingRepository;
 import com.example.CBS.repository.CabRepository;
 import com.example.CBS.repository.DriverRepository;
 import com.example.CBS.repository.RiderRepository;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -248,4 +250,9 @@ public class BookingService {
         double c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
         return R * c; // Distance in kilometers
     }
+
+    public Page<Booking> getAllBookings(Pageable pageable) {
+        return bookingRepository.findAll(pageable);
+    }
+
 }

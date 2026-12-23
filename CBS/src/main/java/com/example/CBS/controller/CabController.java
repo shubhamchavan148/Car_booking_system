@@ -2,6 +2,7 @@
 package com.example.CBS.controller;
 
 import com.example.CBS.model.Cab;
+import com.example.CBS.model.Location;
 import com.example.CBS.payload.request.CabRegistrationRequest;
 import com.example.CBS.payload.request.DriverLocationUpdateRequest;
 import com.example.CBS.security.services.UserDetailsImpl;
@@ -58,7 +59,10 @@ public class CabController {
     @PreAuthorize("hasRole('DRIVER')")
     public ResponseEntity<String> updateDriverLocation(@Valid @RequestBody DriverLocationUpdateRequest request) {
         Long driverId = getCurrentUserId();
-        cabService.updateDriverLocation(driverId, request.getCurrentLocation());
+        Location location = new Location();
+        location.setLatitude(request.getCurrentLocation().getLatitude());
+        location.setLongitude(request.getCurrentLocation().getLongitude());
+        cabService.updateDriverLocation(driverId, location);
         return ResponseEntity.ok("Driver location updated successfully.");
     }
 

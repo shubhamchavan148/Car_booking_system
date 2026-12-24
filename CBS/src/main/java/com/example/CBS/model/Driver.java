@@ -16,10 +16,6 @@ import lombok.ToString;
 @ToString(callSuper = true, exclude = "cab")
 public class Driver extends User {
     private String licenseNumber;
-
-    @Version
-    private Long version;
-
     private Double rating = 0.0;
     private Integer numberOfRatings = 0;
 

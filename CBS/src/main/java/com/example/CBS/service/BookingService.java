@@ -1,5 +1,6 @@
 package com.example.CBS.service;
 
+import com.example.CBS.event.RideEventProducer;
 import com.example.CBS.exception.BookingConflictException;
 import com.example.CBS.model.*;
 import com.example.CBS.model.Booking.BookingStatus;
@@ -31,6 +32,7 @@ public class BookingService {
     private final PaymentService paymentService;
     private final RedisGeoService redisGeoService;
     private final RedisLockService redisLockService;
+    private final RideEventProducer rideEventProducer;
 
     public BookingService(BookingRepository bookingRepository,
                           RiderRepository riderRepository,
@@ -38,7 +40,8 @@ public class BookingService {
                           CabRepository cabRepository,
                           PaymentService paymentService,
                           RedisGeoService redisGeoService,
-                          RedisLockService redisLockService) {
+                          RedisLockService redisLockService,
+                          RideEventProducer rideEventProducer) {
         this.bookingRepository = bookingRepository;
         this.riderRepository = riderRepository;
         this.driverRepository = driverRepository;
@@ -46,6 +49,7 @@ public class BookingService {
         this.paymentService = paymentService;
         this.redisGeoService = redisGeoService;
         this.redisLockService = redisLockService;
+        this.rideEventProducer = rideEventProducer;
     }
 
     @Transactional
@@ -220,11 +224,14 @@ public class BookingService {
         booking.setStatus(BookingStatus.COMPLETED);
         booking.setActualFare(calculateActualFare(booking));
         bookingRepository.save(booking);
+
         paymentService.createPaymentForBooking(booking);
+
         Driver driver = booking.getDriver();
         driver.setIsAvailable(true);
         driver.setCurrentLocation(booking.getDropoffLocation());
         driverRepository.save(driver);
+
         if (booking.getCab() != null && booking.getDropoffLocation() != null) {
             redisGeoService.updateDriverLocation(
                     driver.getId(),
@@ -233,6 +240,19 @@ public class BookingService {
                     booking.getDropoffLocation().getLongitude()
             );
         }
+
+        rideEventProducer.publishRideCompleted(new com.example.CBS.event.RideCompletedEvent(
+                booking.getId(),
+                booking.getRider().getId(),
+                booking.getRider().getEmail(),
+                driver.getId(),
+                driver.getUsername(),
+                booking.getPickupLocation() != null ? booking.getPickupLocation().getAddress() : "N/A",
+                booking.getDropoffLocation() != null ? booking.getDropoffLocation().getAddress() : "N/A",
+                booking.getActualFare(),
+                booking.getEndTime()
+        ));
+
         return booking;
     }
     @Transactional
